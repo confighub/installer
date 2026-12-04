@@ -23,7 +23,7 @@ settings are deferred until after installation. Configuration as data makes this
 by storing the configuration data rather than re-rendering from scratch. That decouples
 [configuration authoring](https://docs.confighub.com/guide/authoring-config/) from
 [configuration editing](https://itnext.io/configuration-editing-is-imperative-fa9db379fbe4).
-Changes [can be merged](https://docs.confighub.com/guide/variants/#merging-external-sources-into-confighub).
+Changes [can be merged](https://docs.confighub.com/guide/variant-units/#merging-external-sources-into-confighub).
 
 This enables customizations that would need to all be combined a single generator in configuration
 as code to be decoupled. For example, configuration can be initially [authored](https://docs.confighub.com/guide/authoring-config/)
