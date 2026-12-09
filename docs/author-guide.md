@@ -571,8 +571,8 @@ The collector's stdout is parsed as a YAML map and persisted to
 templates as `{{ .Facts.<key> }}`. The collector may also write
 `.env.secret` files inside the package working copy at paths its
 kustomize secretGenerator references; the installer never reads or
-uploads those files. Rendered Secret resources are routed to
-`out/secrets/` and never uploaded as Units.
+uploads those files. A rendered Secret with values, in `data` or
+`stringData`, is routed to `out/secrets/` and never uploaded as a Unit.
 
 **Re-run on every setup**. `installer setup` re-runs the collector
 on each invocation (whether or not `--pull` was passed). Facts are
@@ -928,6 +928,18 @@ describes both modes in full.
 flow through the existing sensitive-resource pathway: rendered to
 `out/secrets/`, never uploaded as Units. The roadmap for a better
 secrets story is tracked separately.
+
+### Secrets with no values
+
+A Secret with no `data` and no `stringData` holds no secret material,
+so it is rendered to `out/manifests/` and uploaded like any other
+resource. Charts create Secrets that way for a controller to fill in
+on the cluster, such as a webhook's TLS certificates or a server's
+signing key: a pod does not start until the Secrets its volumes name
+exist, so the controller cannot create them itself. Leave them in the
+package as they are: ConfigHub applies them with the rest, and `cub k8s
+refresh` drops the values the controller writes into them rather than
+bringing them into configuration.
 
 ## Authoring best practices
 

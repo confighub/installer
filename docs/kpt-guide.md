@@ -84,8 +84,8 @@ git add . && git commit -m "kpt: clone base into out/post-install"
 ```
 
 `out/.gitignore` (written by the installer) keeps `out/secrets/` out of
-git; the base package is `out/manifests/` only, which never contains
-rendered Secrets.
+git; the base package is `out/manifests/` only, which never contains a
+Secret holding values.
 
 ## Make post-install changes
 

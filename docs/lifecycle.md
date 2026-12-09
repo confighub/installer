@@ -245,7 +245,8 @@ create-or-update.
 
 - **What each request carries.** The package's rendered manifests
   (`out/manifests/`, or `out/<dep>/manifests/`) and its installer record
-  (see below). Secrets are rendered to `out/secrets/` and never uploaded.
+  (see below). Secrets holding values are rendered to `out/secrets/` and
+  never uploaded; a Secret with no values is uploaded like any resource.
 - **What ConfigHub does with it.** Every resource becomes its own Unit,
   named for the resource. A resource new to the render is created, a
   changed one is 3-way merged into its Unit, an unchanged one is left
