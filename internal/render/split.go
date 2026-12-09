@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/confighub/installer/pkg/api"
+	"github.com/confighub/sdk/configkit/k8skit"
 	"gopkg.in/yaml.v3"
 )
 
@@ -30,9 +31,13 @@ type File struct {
 	Kind       string
 	Name       string
 	Namespace  string
-	// Sensitive marks resources that must never be uploaded as Units.
-	// Currently set for any v1/Secret. Routed to out/secrets/ instead of
-	// out/manifests/ and skipped by `installer upload`.
+	// Sensitive marks resources that must never be uploaded as Units: a
+	// v1/Secret with an entry in data or stringData. Routed to out/secrets/
+	// instead of out/manifests/ and skipped by `installer upload`. A Secret
+	// with neither carries no secret material, so it is uploaded like any
+	// other resource: charts create Secrets that way for a controller to fill
+	// in on the cluster, because a pod does not start until the Secrets its
+	// volumes name exist.
 	Sensitive bool
 }
 
@@ -92,6 +97,10 @@ func fileForDoc(doc []byte) (*File, error) {
 		return nil, nil
 	}
 	slug := slugify(meta.Kind, meta.Metadata.Namespace, meta.Metadata.Name)
+	sensitive, err := k8skit.SecretHoldsValues(doc)
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", meta.Kind, meta.Metadata.Name, err)
+	}
 	return &File{
 		Filename:   slug + ".yaml",
 		Slug:       slug,
@@ -100,16 +109,8 @@ func fileForDoc(doc []byte) (*File, error) {
 		Kind:       meta.Kind,
 		Name:       meta.Metadata.Name,
 		Namespace:  meta.Metadata.Namespace,
-		Sensitive:  isSensitiveKind(meta.APIVersion, meta.Kind),
+		Sensitive:  sensitive,
 	}, nil
-}
-
-// isSensitiveKind reports whether a rendered resource must be routed to
-// out/secrets/ and excluded from upload. Currently just v1/Secret; the
-// kustomize secretGenerator-with-disableNameSuffixHash pattern is what
-// produces those resources in installer packages.
-func isSensitiveKind(apiVersion, kind string) bool {
-	return apiVersion == "v1" && kind == "Secret"
 }
 
 // slugify derives a Unit slug from kind + namespace + name following kubectl-

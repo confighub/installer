@@ -48,8 +48,9 @@ chain can operate on it from inside the kustomize pipeline.
   3118](https://github.com/kptdev/kpt/issues/3118) — the kustomize
   community never settled the question. We sidestep it by piggybacking
   on `configMapGenerator`.
-- Secrets. The current `out/secrets/` opt-out path stays; secrets
-  are never uploaded. A better secrets story is on the roadmap.
+- Secrets. The current `out/secrets/` opt-out path stays; a Secret
+  holding values is never uploaded, and one with none is uploaded like
+  any resource. A better secrets story is on the roadmap.
 
 ## Background
 
