@@ -5,17 +5,21 @@ package cli
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/confighub/installer/pkg/installer"
 )
 
 func newInstallCmd() *cobra.Command {
 	var (
-		answers flowOptions
-		flags   uploadFlags
-		yes     bool
+		answers     flowOptions
+		flags       uploadFlags
+		yes         bool
+		kubeContext string
 	)
 	cmd := &cobra.Command{
 		Use:   "install <package>",
@@ -42,6 +46,13 @@ rendered, as upload does, unless --yes is given. Rendered Secrets stay in
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := commandContext(cmd)
+			imagePatch := metricsPatchRequested(args[0], answers.setImage)
+			if cmd.Flags().Changed("kube-context") || imagePatch {
+				if !imagePatch {
+					return fmt.Errorf("--kube-context currently supports %s with --set-image %s=%s:v0.8.1", metricsPatchPackage, metricsImage, metricsImage)
+				}
+				return installMetricsPatch(cmd, flags.space, kubeContext, answers.namespace)
+			}
 			flags.noteChanged(cmd)
 			answers.pullRef = args[0]
 			answers.workDir = flags.workDir
@@ -70,12 +81,62 @@ rendered, as upload does, unless --yes is given. Rendered Secrets stay in
 			return reportUpload(ctx, res.Upload, err, "installing")
 		},
 	}
+	cmd.Flags().StringVar(&kubeContext, "kube-context", "", "cluster context for the supported in-place Metrics Server image update")
 	registerAnswerFlags(cmd, &answers)
 	flags.register(cmd)
 	cmd.Flags().Lookup("space").Usage = "Space to install into (required): its installer record is re-entered, and the package uploads to it; dependencies upload into --space-pattern's Spaces"
 	_ = cmd.MarkFlagRequired("space")
 	cmd.Flags().BoolVar(&yes, "yes", false, "empty Units whose resources left the render without asking")
 	return cmd
+}
+
+const metricsPatchPackage = metricsPackage + ":3.13.0"
+
+// Match a request to change just the installed executable. Keep ordinary
+// package installs on their existing path.
+func metricsPatchRequested(ref string, images []string) bool {
+	if ref != metricsPatchPackage || len(images) != 1 {
+		return false
+	}
+	name, value, ok := strings.Cut(images[0], "=")
+	return ok && name == metricsImage && (value == metricsPatch || value == metricsImage+":v0.8.1")
+}
+
+func installMetricsPatch(cmd *cobra.Command, space, kubeContext, namespace string) error {
+	if strings.TrimSpace(kubeContext) == "" || strings.TrimSpace(space) == "" {
+		return fmt.Errorf("select the existing installation with --space and --kube-context")
+	}
+	var extra []string
+	cmd.Flags().Visit(func(f *pflag.Flag) {
+		switch f.Name {
+		case "space", "kube-context", "set-image", "namespace", "non-interactive":
+		default:
+			extra = append(extra, "--"+f.Name)
+		}
+	})
+	if len(extra) > 0 {
+		return fmt.Errorf("image-only update cannot also apply %s", strings.Join(extra, ", "))
+	}
+	ctx := commandContext(cmd)
+	inst, err := newInstaller(ctx, false)
+	if err != nil {
+		return err
+	}
+	result, plan := checkMetricsInstall(ctx, inst, space, kubeContext, namespace)
+	if err := writeAssessment(cmd.OutOrStdout(), result); err != nil {
+		return err
+	}
+	if result.Decision == "up-to-date" {
+		return nil
+	}
+	if plan == nil {
+		return fmt.Errorf("image update has not completed: %s", result.Decision)
+	}
+	if err := inst.ApplyMetricsServerImagePatch(ctx, plan); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated Unit %s/%s to v0.8.1 without running setup. Publish and deliver its release to roll out the image.\n", plan.Space, plan.Unit)
+	return err
 }
 
 // installError adds the flag or command that remedies an install that stopped

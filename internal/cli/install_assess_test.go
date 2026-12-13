@@ -133,3 +133,31 @@ func TestAssessReadFailure(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestAutomaticMetricsCheckStopsBeforeSetup(t *testing.T) {
+	newEnv(t)
+	dir := t.TempDir()
+	stub := filepath.Join(dir, "kubectl")
+	if err := os.WriteFile(stub, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	for _, image := range []string{metricsPatch, metricsImage + ":v0.8.1"} {
+		args := []string{"install", metricsPatchPackage, "--space", "test", "--set-image", metricsImage + "=" + image}
+		if r := mustFail(t, args...); !strings.Contains(r.stderr, "select the existing installation") {
+			t.Fatal(r)
+		}
+		args = append(args, "--kube-context", "test")
+		if r := mustFail(t, args...); !strings.Contains(r.stdout, "Found on test") || !strings.Contains(r.stderr, "has not completed") {
+			t.Fatal(r)
+		}
+		if r := mustFail(t, append(args, "--input", "other=true")...); !strings.Contains(r.stderr, "cannot also apply") {
+			t.Fatal(r)
+		}
+	}
+	for _, request := range hub.Requests() {
+		if request.Method != "GET" {
+			t.Fatalf("unexpected mutation: %+v", request)
+		}
+	}
+}

@@ -165,15 +165,26 @@ installation, select the ConfigHub Space and Kubernetes context explicitly:
 cub installer check metrics-server --space my-metrics --kube-context my-cluster
 ```
 
-The assessment reads the installer record and uses `kubectl get` to trace the
-registered metrics API to its Service and the standard Metrics Server Deployment.
-It reports the configured image, signs of Helm, Flux or Argo CD ownership, and
-the next step. Use `--json` for the same observations in a script. The scoped
-in-place candidate requires a 3.13.0 default-preset record. The assessment
-does not prove delivery ownership, audit RBAC or TLS, or query fresh metrics.
-The JSON decision names the next step: `inspect`, `trace-owner`,
-`preview-candidate` or `verify-running-version`. Exit zero means a report was
-produced. Every decision still requires a separate action to change the target.
+For an existing installation, install runs this check automatically when you
+request the supported image patch. The package stays at 3.13.0. The following
+command updates its Deployment Unit to the pinned v0.8.1 digest:
+
+```sh
+image=registry.k8s.io/metrics-server/metrics-server
+cub installer install metrics-server-metrics-server:3.13.0 \
+  --space my-metrics --kube-context my-cluster --set-image "$image=$image:v0.8.1"
+```
+
+Publish and deliver the resulting ConfigHub release through your normal path.
+Repeat the same install command after delivery. It reports **Already up to
+date** when the selected Unit revision is deployed, its ready single-replica
+backend runs the requested image and returns fresh node metrics.
+
+This path supports the default preset and checks the release origin against the
+Unit in the named Space. An uncertain origin or controller handoff prompts
+inspection. A pending release prompts a delivery check. The explicit check
+also supports `--json`. Exit zero for that command means it produced a report.
+An install that cannot verify its next step returns an error before setup.
 
 If you have the current and proposed manifests, the Workshop plugin also offers
 `cub config diff before.yaml after.yaml` to show the edits and

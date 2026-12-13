@@ -21,7 +21,15 @@ const metricsPackage = "metrics-server-metrics-server"
 const metricsImage = "registry.k8s.io/metrics-server/metrics-server"
 const metricsPatch = metricsImage + "@sha256:b2d2efaf5ac3b366ed0f839d2412a2c4279d4fc2a2a733f12c52133faed36c41"
 
+// releaseOrigin is written on each Kubernetes object in a ConfigHub release.
+type releaseOrigin struct {
+	SpaceID     string
+	UnitID      string
+	RevisionNum int64
+}
+
 type installAssessment struct {
+	origin    releaseOrigin
 	Context   string `json:"context"`
 	Space     string `json:"space"`
 	Namespace string `json:"namespace"`
@@ -101,20 +109,7 @@ func newCheckCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rec, lookup := inst.FindRecord(ctx, space, metricsPackage)
-			result := installAssessment{Context: kubeContext, Space: space, Namespace: namespace, Update: "Unknown.", Next: "Check the selected target and its delivery owner."}
-			switch {
-			case lookup == nil:
-				result.Record = fmt.Sprintf("%s %s", rec.Package(), rec.Version())
-			case errors.Is(lookup, installer.ErrNoInstallerRecord):
-				result.Record = "No matching record in this Space."
-			default:
-				result.Record = "Could not verify the installer record."
-			}
-			if err := assessMetrics(ctx, &result, rec, targetReader(kubeContext)); err != nil {
-				result.Update = "Unknown. Target inspection was incomplete."
-				result.Next = fmt.Sprintf("Check read access and connectivity to %s (%s).", kubeContext, err)
-			}
+			result, _ := checkMetricsInstall(ctx, inst, space, kubeContext, namespace)
 			if asJSON {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
@@ -130,6 +125,72 @@ func newCheckCmd() *cobra.Command {
 	_ = cmd.MarkFlagRequired("space")
 	_ = cmd.MarkFlagRequired("kube-context")
 	return cmd
+}
+
+// checkMetricsInstall is shared by the read-only check and install. Only a
+// ConfigHub release naming the selected Unit can qualify for an update.
+func checkMetricsInstall(ctx context.Context, inst *cliInstaller, space, kubeContext, namespace string) (installAssessment, *installer.MetricsServerImagePatch) {
+	rec, lookup := inst.FindRecord(ctx, space, metricsPackage)
+	result := installAssessment{Context: kubeContext, Space: space, Namespace: namespace, Update: "Unknown.", Next: "Check the selected target and its delivery owner."}
+	switch {
+	case lookup == nil:
+		result.Record = fmt.Sprintf("%s %s", rec.Package(), rec.Version())
+	case errors.Is(lookup, installer.ErrNoInstallerRecord):
+		result.Record = "No matching record in this Space."
+	default:
+		result.Record = "Could not verify the installer record."
+	}
+	if err := assessMetrics(ctx, &result, rec, targetReader(kubeContext)); err != nil {
+		result.Update = "Unknown. Target inspection was incomplete."
+		result.Next = fmt.Sprintf("Check read access and connectivity to %s (%s).", kubeContext, err)
+	}
+
+	if result.Decision != "preview-candidate" && result.Decision != "verify-running-version" {
+		return result, nil
+	}
+	if result.origin.UnitID == "" || result.origin.SpaceID == "" || result.origin.RevisionNum < 1 {
+		result.Decision = "inspect"
+		result.Update = "The deployed workload has no verifiable ConfigHub release origin."
+		result.Next = "Identify the source of this Deployment before changing the selected Space."
+		return result, nil
+	}
+	plan, err := inst.PlanMetricsServerImagePatch(ctx, space, result.Namespace)
+	if err != nil {
+		result.Decision = "inspect"
+		result.Update = "Could not verify the desired Deployment in ConfigHub."
+		result.Next = err.Error()
+		return result, nil
+	}
+	if result.origin.SpaceID != plan.SpaceID || result.origin.UnitID != plan.UnitID {
+		result.Decision = "inspect"
+		result.Update = "The cluster Deployment belongs to another Space or Unit."
+		result.Next = "Select the Space and target that own the same Deployment."
+		return result, nil
+	}
+	if result.origin.RevisionNum != int64(plan.HeadRevisionNum) {
+		result.Decision = "await-delivery"
+		result.Update = "The cluster is on a different Unit revision."
+		result.Next = "Check the current release and its delivery before retrying install."
+		return result, nil
+	}
+	if result.Decision == "verify-running-version" && !plan.Changed() {
+		if err := verifyMetricsHealth(ctx, kubeContext, result.Namespace); err != nil {
+			result.Next = "Check rollout health: " + err.Error()
+			return result, nil
+		}
+		result.Decision = "up-to-date"
+		result.Update = "Already up to date. The v0.8.1 image is running and serving fresh node metrics."
+		result.Next = "No action needed."
+		return result, nil
+	}
+	if result.Decision != "preview-candidate" || !plan.Changed() {
+		result.Decision = "inspect"
+		result.Update = "The configured images in ConfigHub and the cluster disagree."
+		result.Next = "Inspect the change to the deployed Unit before retrying."
+		return result, nil
+	}
+	result.Next = "Update the image in the existing ConfigHub Unit, then deliver its release."
+	return result, plan
 }
 
 func writeAssessment(w io.Writer, r installAssessment) error {
@@ -221,6 +282,12 @@ func assessMetrics(ctx context.Context, r *installAssessment, rec *installer.Ins
 	// Recognized tracking markers are hints. They alone cannot grant authority
 	// or demonstrate that this workload was delivered from the selected Space.
 	m := dep.Metadata
+	if raw := m.Annotations["confighub.com/origin"]; raw != "" {
+		var origin releaseOrigin
+		if json.Unmarshal([]byte(raw), &origin) == nil {
+			r.origin = origin
+		}
+	}
 	var owners []string
 	if m.Labels["kustomize.toolkit.fluxcd.io/name"] != "" || m.Labels["helm.toolkit.fluxcd.io/name"] != "" {
 		owners = append(owners, "Flux")
