@@ -18,6 +18,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/rest"
@@ -32,6 +33,7 @@ import (
 type httpWorkloadHealth struct {
 	Namespace, Deployment, Container, Image, Service, Path, BodySHA256 string
 	Port                                                               int32
+	deploymentVersion, serviceVersion                                  string
 }
 
 func (probe httpWorkloadHealth) validate() error {
@@ -107,6 +109,27 @@ type readHealthIndex func(context.Context, name.Digest) (*ocispec.Index, error)
 type readHealthBodyDigest func(context.Context, string) (digest.Digest, error)
 
 func observeHTTPWorkloadHealth(ctx context.Context, probe httpWorkloadHealth, get readHealthResource, getIndex readHealthIndex, getBodyDigest readHealthBodyDigest) error {
+	// Keep managed verification tied to the objects whose origin and tracking
+	// metadata were inspected, including when they are replaced mid-check.
+	if probe.deploymentVersion != "" {
+		read := get
+		get = func(ctx context.Context, path string, into any) error {
+			if err := read(ctx, path, into); err != nil {
+				return err
+			}
+			switch obj := into.(type) {
+			case *appsv1.Deployment:
+				if obj.ResourceVersion != probe.deploymentVersion {
+					return fmt.Errorf("Deployment changed during verification")
+				}
+			case *corev1.Service:
+				if obj.ResourceVersion != probe.serviceVersion {
+					return fmt.Errorf("Service changed during verification")
+				}
+			}
+			return nil
+		}
+	}
 	workload := healthWorkload{namespace: probe.Namespace, deployment: probe.Deployment, container: probe.Container, image: probe.Image}
 	deploymentUID, err := observeHealthDeployment(ctx, workload, get)
 	if err != nil {

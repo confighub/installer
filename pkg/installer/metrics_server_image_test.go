@@ -68,6 +68,7 @@ func TestDeploymentImagePatchConfigHub(t *testing.T) {
 		name, wantError                                                 string
 		alreadyPatched, noETag, duplicate, previewDrift, concurrentEdit bool
 		useMetrics, legacyPath, collision, unpinned, changedChangeSet   bool
+		verifyOnly, noDataHash                                          bool
 	}{
 		{name: "preview and apply"},
 		{name: "Metrics compatibility with tag", useMetrics: true},
@@ -76,6 +77,9 @@ func TestDeploymentImagePatchConfigHub(t *testing.T) {
 		{name: "unpinned target", unpinned: true, wantError: "pinned by digest"},
 		{name: "moved Unit ChangeSet", changedChangeSet: true, wantError: "ChangeSet changed after preview"},
 		{name: "already pinned", alreadyPatched: true},
+		{name: "verify current image without a preview", verifyOnly: true, alreadyPatched: true},
+		{name: "refuse different current image without a preview", verifyOnly: true, wantError: "expected one of"},
+		{name: "refuse unverified head content", verifyOnly: true, alreadyPatched: true, noDataHash: true, wantError: "changed during inspection"},
 		{name: "missing ETag", noETag: true, wantError: "ETag"},
 		{name: "duplicate Unit", duplicate: true, wantError: "found 2"},
 		{name: "unexpected preview diff", previewDrift: true, wantError: "different from the image-only change"},
@@ -107,6 +111,9 @@ func TestDeploymentImagePatchConfigHub(t *testing.T) {
 			want := deployment(desired)
 			if tc.alreadyPatched {
 				data = want
+			}
+			if tc.verifyOnly && !tc.noDataHash {
+				unit.DataHash = fmt.Sprintf("%x", sha256.Sum256([]byte(data)))
 			}
 			etag := func() string { return fmt.Sprintf(`"%x"`, sha256.Sum256([]byte(data))) }
 			lists, previews, writes := 0, 0, 0
@@ -200,7 +207,9 @@ func TestDeploymentImagePatchConfigHub(t *testing.T) {
 				desired = baseline
 			}
 			var p *DeploymentImagePatch
-			if tc.useMetrics {
+			if tc.verifyOnly {
+				p, err = inst.VerifyDeploymentImage(t.Context(), "test", "observability", packageName, workload, container, desired)
+			} else if tc.useMetrics {
 				p, err = inst.PlanMetricsServerImagePatch(t.Context(), "test", "observability")
 			} else {
 				p, err = inst.PlanDeploymentImagePatch(t.Context(), "test", "observability", packageName, workload, container, baseline, desired)
@@ -229,7 +238,7 @@ func TestDeploymentImagePatchConfigHub(t *testing.T) {
 			switch {
 			case tc.unpinned:
 				wantLists = 0
-			case !tc.alreadyPatched && !tc.noETag && !tc.duplicate && !tc.collision:
+			case !tc.verifyOnly && !tc.alreadyPatched && !tc.noETag && !tc.duplicate && !tc.collision:
 				wantPreviews = 1
 				if !tc.previewDrift {
 					wantLists++

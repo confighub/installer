@@ -35,15 +35,16 @@ func TestObserveHTTPWorkloadHealth(t *testing.T) {
 		Namespace: "demo", Deployment: "web", Container: "app",
 		Image: "docker.io/example/web:v1@" + indexDigest.String(), Service: "frontend", Port: 80,
 		Path: "/index.html?format=text", BodySHA256: wantBody.Encoded(),
+		deploymentVersion: "17", serviceVersion: "19",
 	}
 	runtime := "docker-pullable://index.docker.io/example/web@" + manifestDigest.String()
 	fixture := map[string]string{
 		deployment: fmt.Sprintf(
-			`{"metadata":{"name":"web","uid":"d","generation":2},
+			`{"metadata":{"name":"web","uid":"d","resourceVersion":"17","generation":2},
 				"spec":{"replicas":1,"template":{"spec":{"containers":[{"name":"app","image":%q}]}}},
 				"status":{"replicas":1,"readyReplicas":1,"updatedReplicas":1,"availableReplicas":1,"observedGeneration":2,
 					"conditions":[{"type":"Available","status":"True"}]}}`, "example/web@"+indexDigest.String()),
-		service: `{"metadata":{"name":"frontend","uid":"s"},"spec":{"selector":{"app":"web"},
+		service: `{"metadata":{"name":"frontend","uid":"s","resourceVersion":"19"},"spec":{"selector":{"app":"web"},
 			"ports":[{"name":"web","port":80,"protocol":"TCP","targetPort":8080}]}}`,
 		slices: `{"items":[{"metadata":{"labels":{"kubernetes.io/service-name":"frontend"},
 			"ownerReferences":[{"apiVersion":"v1","kind":"Service","name":"frontend","uid":"s","controller":true}]},
@@ -76,6 +77,8 @@ func TestObserveHTTPWorkloadHealth(t *testing.T) {
 		{name: "different manifest", path: pod, before: runtime, after: digest.FromString("foreign manifest").String(), useIndex: true, wantError: "not a verified linux/arm64 manifest"},
 		{name: "proxy routes to a different Pod", path: endpoints, before: `"uid":"p"`, after: `"uid":"foreign"`, useIndex: true, wantError: "proxy Endpoints include an unverified Pod or port"},
 		{name: "proxy routes to a different port", path: endpoints, before: `"port":8080`, after: `"port":9090`, useIndex: true, wantError: "proxy Endpoints include an unverified Pod or port"},
+		{name: "Deployment changed after origin inspection", path: deployment, before: `"resourceVersion":"17"`, after: `"resourceVersion":"18"`, wantError: "Deployment changed during verification"},
+		{name: "Service changed after origin inspection", path: service, before: `"resourceVersion":"19"`, after: `"resourceVersion":"20"`, wantError: "Service changed during verification"},
 		{name: "unexpected response body", useIndex: true, body: digest.FromString("wrong response bytes\n"), wantError: "response body digest was"},
 	}
 	for _, tc := range tests {
