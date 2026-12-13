@@ -68,6 +68,7 @@ ArgoCD, Flux, or direct Kubernetes apply.`,
 		newShowCmd(),
 		newPullCmd(),
 		newInspectCmd(),
+		newCheckCmd(),
 		newListCmd(),
 		// Registry auth
 		newLoginCmd(),

@@ -91,7 +91,7 @@ func TestMetricsInstallAssessment(t *testing.T) {
 	}
 }
 
-func TestAssessCommandCannotInstall(t *testing.T) {
+func TestCheckCommandCannotInstall(t *testing.T) {
 	newEnv(t)
 	dir := t.TempDir()
 	stub := filepath.Join(dir, "kubectl")
@@ -100,7 +100,7 @@ func TestAssessCommandCannotInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	args := []string{"install", "assess", "metrics-server", "--space", "uninstalled", "--kube-context", "trial", "--json"}
+	args := []string{"check", "metrics-server", "--space", "uninstalled", "--kube-context", "trial", "--json"}
 	check := func(expected string) {
 		t.Helper()
 		r := mustRun(t, args...)
@@ -122,8 +122,8 @@ func TestAssessCommandCannotInstall(t *testing.T) {
 			t.Fatalf("unexpected request: %+v", req)
 		}
 	}
-	mustFail(t, "install", "assess", "other", "--space", "demo", "--kube-context", "trial")
-	mustFail(t, "install", "assess", "metrics-server", "--space", "demo")
+	mustFail(t, "check", "other", "--space", "demo", "--kube-context", "trial")
+	mustFail(t, "check", "metrics-server", "--space", "demo")
 }
 
 func TestAssessReadFailure(t *testing.T) {

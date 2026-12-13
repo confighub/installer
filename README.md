@@ -162,7 +162,7 @@ To assess the Metrics Server v0.8.0 to v0.8.1 image patch before changing an
 installation, select the ConfigHub Space and Kubernetes context explicitly:
 
 ```sh
-cub installer install assess metrics-server --space my-metrics --kube-context my-cluster
+cub installer check metrics-server --space my-metrics --kube-context my-cluster
 ```
 
 The assessment reads the installer record and uses `kubectl get` to trace the
@@ -174,6 +174,10 @@ does not prove delivery ownership, audit RBAC or TLS, or query fresh metrics.
 The JSON decision names the next step: `inspect`, `trace-owner`,
 `preview-candidate` or `verify-running-version`. Exit zero means a report was
 produced. Every decision still requires a separate action to change the target.
+
+If you have the current and proposed manifests, the Workshop plugin also offers
+`cub config diff before.yaml after.yaml` to show the edits and
+`cub config check after.yaml` to check the candidate file.
 
 A package ConfigHub publishes is named by itself, its newest release
 unless a version is given: `installer install k8sbot --space k8sbot`, or

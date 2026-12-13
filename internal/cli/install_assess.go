@@ -85,11 +85,11 @@ func targetReader(kubeContext string) readObject {
 	}
 }
 
-func newInstallAssessCmd() *cobra.Command {
+func newCheckCmd() *cobra.Command {
 	var space, kubeContext, namespace string
 	var asJSON bool
 	cmd := &cobra.Command{
-		Use: "assess metrics-server", Short: "Inspect an existing Metrics Server installation before the v0.8.1 image patch (read-only)",
+		Use: "check metrics-server", Short: "Inspect an existing Metrics Server installation before the v0.8.1 image patch (read-only)",
 		Long: "Reads the Metrics Server installer record in the selected Space and Kubernetes objects in the explicit context. Assesses only the 3.13.0 default preset and its v0.8.0 to v0.8.1 image patch. No setup, upload, adoption or release is performed.",
 		Args: cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs), ValidArgs: []string{"metrics-server"},
 		RunE: func(cmd *cobra.Command, _ []string) error {
