@@ -70,6 +70,7 @@ rendered, as upload does, unless --yes is given. Rendered Secrets stay in
 			return reportUpload(ctx, res.Upload, err, "installing")
 		},
 	}
+	cmd.AddCommand(newInstallAssessCmd())
 	registerAnswerFlags(cmd, &answers)
 	flags.register(cmd)
 	cmd.Flags().Lookup("space").Usage = "Space to install into (required): its installer record is re-entered, and the package uploads to it; dependencies upload into --space-pattern's Spaces"

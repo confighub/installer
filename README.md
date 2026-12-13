@@ -158,6 +158,23 @@ bin/installer install ./examples/hello-app --space my-greeter \
   --non-interactive --select monitoring --namespace demo
 ```
 
+To assess the Metrics Server v0.8.0 to v0.8.1 image patch before changing an
+installation, select the ConfigHub Space and Kubernetes context explicitly:
+
+```sh
+cub installer install assess metrics-server --space my-metrics --kube-context my-cluster
+```
+
+The assessment reads the installer record and uses `kubectl get` to trace the
+registered metrics API to its Service and the standard Metrics Server Deployment.
+It reports the configured image, signs of Helm, Flux or Argo CD ownership, and
+the next step. Use `--json` for the same observations in a script. The scoped
+in-place candidate requires a 3.13.0 default-preset record. The assessment
+does not prove delivery ownership, audit RBAC or TLS, or query fresh metrics.
+The JSON decision names the next step: `inspect`, `trace-owner`,
+`preview-candidate` or `verify-running-version`. Exit zero means a report was
+produced. Every decision still requires a separate action to change the target.
+
 A package ConfigHub publishes is named by itself, its newest release
 unless a version is given: `installer install k8sbot --space k8sbot`, or
 `k8sbot:v0.2.13`. A package on this machine is always written as a path, as
