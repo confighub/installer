@@ -186,6 +186,24 @@ inspection. A pending release prompts a delivery check. The explicit check
 also supports `--json`. Exit zero for that command means it produced a report.
 An install that cannot verify its next step returns an error before setup.
 
+For an HTTP application on a single-replica Deployment, either verb accepts
+the same pinned image request and expected page checksum:
+
+```sh
+args=("$package" --space "$space" --kube-context "$cluster"
+      --set-image "$repository=$pinned_image" --http-service "$service"
+      --expect-body-sha256 "$expected_sha256")
+cub installer check "${args[@]}"
+cub installer install "${args[@]}"
+```
+
+Supply the checksum from a known-good page. The default is `GET /` on port
+80. Use `--http-path` and `--http-port` for another endpoint. The check follows
+the Service to the serving Deployment and tests the page before the Unit
+update. After release delivery it checks the runtime digest and page again.
+This path handles an installed default preset with no extra components or
+setup prerequisites and one unambiguous container in the selected repository.
+
 If you have the current and proposed manifests, the Workshop plugin also offers
 `cub config diff before.yaml after.yaml` to show the edits and
 `cub config check after.yaml` to check the candidate file.

@@ -20,6 +20,7 @@ func newInstallCmd() *cobra.Command {
 		flags       uploadFlags
 		yes         bool
 		kubeContext string
+		httpCheck   httpCheckOptions
 	)
 	cmd := &cobra.Command{
 		Use:   "install <package>",
@@ -47,11 +48,8 @@ rendered, as upload does, unless --yes is given. Rendered Secrets stay in
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := commandContext(cmd)
 			imagePatch := metricsPatchRequested(args[0], answers.setImage)
-			if cmd.Flags().Changed("kube-context") || imagePatch {
-				if !imagePatch {
-					return fmt.Errorf("--kube-context currently supports %s with --set-image %s=%s:v0.8.1", metricsPatchPackage, metricsImage, metricsImage)
-				}
-				return installMetricsPatch(cmd, flags.space, kubeContext, answers.namespace)
+			if cmd.Flags().Changed("kube-context") || imagePatch || httpCheck.requested(cmd) {
+				return installImagePatch(cmd, flags.space, kubeContext, answers.namespace, args[0], answers.setImage, httpCheck)
 			}
 			flags.noteChanged(cmd)
 			answers.pullRef = args[0]
@@ -81,7 +79,8 @@ rendered, as upload does, unless --yes is given. Rendered Secrets stay in
 			return reportUpload(ctx, res.Upload, err, "installing")
 		},
 	}
-	cmd.Flags().StringVar(&kubeContext, "kube-context", "", "cluster context for the supported in-place Metrics Server image update")
+	httpCheck.register(cmd)
+	cmd.Flags().StringVar(&kubeContext, "kube-context", "", "cluster context to inspect for an in-place image update")
 	registerAnswerFlags(cmd, &answers)
 	flags.register(cmd)
 	cmd.Flags().Lookup("space").Usage = "Space to install into (required): its installer record is re-entered, and the package uploads to it; dependencies upload into --space-pattern's Spaces"
@@ -102,14 +101,14 @@ func metricsPatchRequested(ref string, images []string) bool {
 	return ok && name == metricsImage && (value == metricsPatch || value == metricsImage+":v0.8.1")
 }
 
-func installMetricsPatch(cmd *cobra.Command, space, kubeContext, namespace string) error {
+func installImagePatch(cmd *cobra.Command, space, kubeContext, namespace, ref string, images []string, httpCheck httpCheckOptions) error {
 	if strings.TrimSpace(kubeContext) == "" || strings.TrimSpace(space) == "" {
 		return fmt.Errorf("select the existing installation with --space and --kube-context")
 	}
 	var extra []string
 	cmd.Flags().Visit(func(f *pflag.Flag) {
 		switch f.Name {
-		case "space", "kube-context", "set-image", "namespace", "non-interactive":
+		case "space", "kube-context", "set-image", "namespace", "non-interactive", "http-service", "http-path", "http-port", "expect-body-sha256":
 		default:
 			extra = append(extra, "--"+f.Name)
 		}
@@ -122,7 +121,10 @@ func installMetricsPatch(cmd *cobra.Command, space, kubeContext, namespace strin
 	if err != nil {
 		return err
 	}
-	result, plan := checkMetricsInstall(ctx, inst, space, kubeContext, namespace)
+	result, plan, err := assessImageRequest(ctx, inst, space, kubeContext, namespace, ref, images, httpCheck)
+	if err != nil {
+		return err
+	}
 	if err := writeAssessment(cmd.OutOrStdout(), result); err != nil {
 		return err
 	}
@@ -132,10 +134,10 @@ func installMetricsPatch(cmd *cobra.Command, space, kubeContext, namespace strin
 	if plan == nil {
 		return fmt.Errorf("image update has not completed: %s", result.Decision)
 	}
-	if err := inst.ApplyMetricsServerImagePatch(ctx, plan); err != nil {
+	if err := inst.ApplyDeploymentImagePatch(ctx, plan); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated Unit %s/%s to v0.8.1 without running setup. Publish and deliver its release to roll out the image.\n", plan.Space, plan.Unit)
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "Updated Unit %s/%s to %s without running setup. Publish and deliver its release to roll out the image.\n", plan.Space, plan.Unit, plan.DesiredImage)
 	return err
 }
 

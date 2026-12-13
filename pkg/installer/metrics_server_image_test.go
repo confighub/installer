@@ -39,7 +39,7 @@ spec:
 
 func TestPatchMetricsServerImage(t *testing.T) {
 	base := metricsDeploymentData(metricsServerSHA080)
-	current, updated, err := patchMetricsServerImage(base, "observability")
+	current, updated, err := patchDeploymentImage(base, "observability", "metrics-server", "metrics-server", metricsServerSHA081, metricsServerSHA080)
 	want := metricsDeploymentData(metricsServerSHA081)
 	if err != nil || current != metricsServerSHA080 || updated != want {
 		t.Fatalf("patch = %q, %q, %v; want %q, %q", current, updated, err, metricsServerSHA080, want)
@@ -56,19 +56,25 @@ func TestPatchMetricsServerImage(t *testing.T) {
 			"      - {name: *ms, image: '" + metricsServerSHA080 + "'}\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, _, err := patchMetricsServerImage(data, "observability"); err == nil {
+			if _, _, err := patchDeploymentImage(data, "observability", "metrics-server", "metrics-server", metricsServerSHA081, metricsServerSHA080); err == nil {
 				t.Fatal("patch accepted unsupported Deployment data")
 			}
 		})
 	}
 }
 
-func TestMetricsServerPatchConfigHub(t *testing.T) {
+func TestDeploymentImagePatchConfigHub(t *testing.T) {
 	for _, tc := range []struct {
 		name, wantError                                                 string
 		alreadyPatched, noETag, duplicate, previewDrift, concurrentEdit bool
+		useMetrics, legacyPath, collision, unpinned, changedChangeSet   bool
 	}{
 		{name: "preview and apply"},
+		{name: "Metrics compatibility with tag", useMetrics: true},
+		{name: "legacy manifest", legacyPath: true},
+		{name: "ambiguous legacy manifest", collision: true, wantError: "ambiguous Deployment"},
+		{name: "unpinned target", unpinned: true, wantError: "pinned by digest"},
+		{name: "moved Unit ChangeSet", changedChangeSet: true, wantError: "ChangeSet changed after preview"},
 		{name: "already pinned", alreadyPatched: true},
 		{name: "missing ETag", noETag: true, wantError: "ETag"},
 		{name: "duplicate Unit", duplicate: true, wantError: "found 2"},
@@ -77,13 +83,28 @@ func TestMetricsServerPatchConfigHub(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			spaceID, unitID, changeSetID := uuid.New(), uuid.New(), uuid.New()
+			packageName, workload, container := "dashboard-chart", "dashboard.v2", "frontend"
+			baseline, desired := "example.com/frontend:1", "example.com/frontend@sha256:"+strings.Repeat("a", 64)
+			if tc.useMetrics {
+				packageName, workload, container = metricsServerPackage, "metrics-server", "metrics-server"
+				baseline, desired = metricsServerImage+":v0.8.0", metricsServerSHA081
+			}
+			resource := "apps/Deployment/observability/" + workload
+			legacyStem := "file/manifests/deployment-observability-" + strings.ReplaceAll(workload, ".", "-")
+			if tc.legacyPath {
+				resource = legacyStem + ".yaml"
+			}
+			deployment := func(image string) string {
+				data := strings.Replace(metricsDeploymentData(image), "name: metrics-server", "name: "+workload, 1)
+				return strings.Replace(data, "{name: metrics-server", "{name: "+container, 1)
+			}
 			unit := &goclientnew.Unit{
 				SpaceID: spaceID, UnitID: unitID, Slug: "custom-slug", ChangeSetID: &changeSetID, HeadRevisionNum: 3,
-				Labels:      map[string]string{"UploadSource": metricsServerPackage},
-				Annotations: map[string]string{"UploadResource": "apps/Deployment/observability/metrics-server"},
+				Labels:      map[string]string{"UploadSource": packageName},
+				Annotations: map[string]string{"UploadResource": resource},
 			}
-			data := metricsDeploymentData(metricsServerSHA080)
-			want := metricsDeploymentData(metricsServerSHA081)
+			data := deployment(baseline)
+			want := deployment(desired)
 			if tc.alreadyPatched {
 				data = want
 			}
@@ -100,16 +121,26 @@ func TestMetricsServerPatchConfigHub(t *testing.T) {
 					body = []goclientnew.ExtendedSpace{{Space: &goclientnew.Space{SpaceID: spaceID, Slug: "test"}}}
 				case r.Method == http.MethodGet && route == "/unit":
 					lists++
-					if got := r.URL.Query().Get("where"); got != fmt.Sprintf("SpaceID = '%s' AND Labels.UploadSource = '%s'", spaceID, metricsServerPackage) {
+					if got := r.URL.Query().Get("where"); got != fmt.Sprintf("SpaceID = '%s' AND Labels.UploadSource = '%s'", spaceID, packageName) {
 						t.Errorf("Unit query = %q", got)
+					}
+					if tc.changedChangeSet && lists > 1 {
+						newChangeSetID := uuid.New()
+						unit.ChangeSetID = &newChangeSetID
 					}
 					other := *unit
 					other.Labels = map[string]string{"UploadSource": "other"}
-					matches := []goclientnew.ExtendedUnit{{Unit: unit}, {Unit: &other}}
-					if tc.duplicate {
-						duplicate := *unit
-						duplicate.UnitID = uuid.New()
-						duplicate.Annotations = map[string]string{"UploadResource": "file/manifests/deployment-observability-metrics-server.yaml"}
+					nearMatch := *unit
+					nearMatch.UnitID = uuid.New()
+					nearMatch.Annotations = map[string]string{"UploadResource": legacyStem + "-worker.yaml"}
+					matches := []goclientnew.ExtendedUnit{{Unit: unit}, {Unit: &other}, {Unit: &nearMatch}}
+					if tc.duplicate || tc.collision {
+						duplicate := nearMatch
+						suffix := ".yaml"
+						if tc.collision {
+							suffix = "-00ff.yaml"
+						}
+						duplicate.Annotations = map[string]string{"UploadResource": legacyStem + suffix}
 						matches = append(matches, goclientnew.ExtendedUnit{Unit: &duplicate})
 					}
 					body = matches
@@ -165,7 +196,15 @@ func TestMetricsServerPatchConfigHub(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			p, err := inst.PlanMetricsServerImagePatch(t.Context(), "test", "observability")
+			if tc.unpinned {
+				desired = baseline
+			}
+			var p *DeploymentImagePatch
+			if tc.useMetrics {
+				p, err = inst.PlanMetricsServerImagePatch(t.Context(), "test", "observability")
+			} else {
+				p, err = inst.PlanDeploymentImagePatch(t.Context(), "test", "observability", packageName, workload, container, baseline, desired)
+			}
 			if err == nil {
 				if p.Changed() == tc.alreadyPatched || p.UnitID != unitID.String() || p.SpaceID != spaceID.String() || p.HeadRevisionNum != 3 {
 					t.Fatalf("plan = %#v", p)
@@ -173,7 +212,11 @@ func TestMetricsServerPatchConfigHub(t *testing.T) {
 				if writes != 0 {
 					t.Fatal("plan wrote Unit data")
 				}
-				err = inst.ApplyMetricsServerImagePatch(t.Context(), p)
+				if tc.useMetrics {
+					err = inst.ApplyMetricsServerImagePatch(t.Context(), p)
+				} else {
+					err = inst.ApplyDeploymentImagePatch(t.Context(), p)
+				}
 			}
 			switch {
 			case tc.wantError == "" && err != nil:
@@ -183,11 +226,16 @@ func TestMetricsServerPatchConfigHub(t *testing.T) {
 			}
 
 			wantPreviews, wantWrites, wantLists := 0, 0, 1
-			if !tc.alreadyPatched && !tc.noETag && !tc.duplicate {
-				wantPreviews++
+			switch {
+			case tc.unpinned:
+				wantLists = 0
+			case !tc.alreadyPatched && !tc.noETag && !tc.duplicate && !tc.collision:
+				wantPreviews = 1
 				if !tc.previewDrift {
-					wantWrites++
 					wantLists++
+					if !tc.changedChangeSet {
+						wantWrites++
+					}
 				}
 			}
 			if previews != wantPreviews || writes != wantWrites || lists != wantLists {

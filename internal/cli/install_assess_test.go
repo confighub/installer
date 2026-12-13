@@ -54,7 +54,7 @@ func TestMetricsInstallAssessment(t *testing.T) {
 					if tc.name == "missing service" {
 						return false, nil
 					}
-					dst.(*metricService).Spec.Selector = map[string]string{"app": "metrics"}
+					dst.(*observedService).Spec.Selector = map[string]string{"app": "metrics"}
 				case "deployment":
 					if ns != "observability" || name != "metrics-server" {
 						t.Fatal(ns, name)
@@ -62,7 +62,7 @@ func TestMetricsInstallAssessment(t *testing.T) {
 					if tc.name == "missing deployment" {
 						return false, nil
 					}
-					dep := dst.(*metricDeployment)
+					dep := dst.(*observedDeployment)
 					dep.Spec.Template.Metadata.Labels = map[string]string{"app": "metrics"}
 					if tc.name == "wrong selector" {
 						dep.Spec.Template.Metadata.Labels = nil

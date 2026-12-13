@@ -47,12 +47,12 @@ type objectMeta struct {
 	Annotations map[string]string
 }
 
-type metricService struct {
+type observedService struct {
 	Metadata objectMeta
 	Spec     struct{ Selector map[string]string }
 }
 
-type metricDeployment struct {
+type observedDeployment struct {
 	Metadata objectMeta
 	Spec     struct {
 		Template struct {
@@ -81,7 +81,11 @@ func targetReader(kubeContext string) readObject {
 		if namespace != "" {
 			args = append(args, "--namespace="+namespace)
 		}
-		args = append(args, "get", kind, name, "--ignore-not-found", "-o", "json")
+		args = append(args, "get", kind)
+		if name != "" {
+			args = append(args, name)
+		}
+		args = append(args, "--ignore-not-found", "-o", "json")
 		out, err := exec.CommandContext(ctx, "kubectl", args...).Output()
 		if err != nil {
 			return false, fmt.Errorf("read %s/%s: %w", kind, name, err)
@@ -96,11 +100,13 @@ func targetReader(kubeContext string) readObject {
 func newCheckCmd() *cobra.Command {
 	var space, kubeContext, namespace string
 	var asJSON bool
+	var images []string
+	var httpCheck httpCheckOptions
 	cmd := &cobra.Command{
-		Use: "check metrics-server", Short: "Inspect an existing Metrics Server installation before the v0.8.1 image patch (read-only)",
-		Long: "Reads the Metrics Server installer record in the selected Space and Kubernetes objects in the explicit context. Assesses only the 3.13.0 default preset and its v0.8.0 to v0.8.1 image patch. No setup, upload, adoption or release is performed.",
-		Args: cobra.MatchAll(cobra.ExactArgs(1), cobra.OnlyValidArgs), ValidArgs: []string{"metrics-server"},
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use: "check <package>", Short: "Check an image change against the installed package and its serving workload",
+		Long: "Inspect the installed Unit and the selected Kubernetes target. For an HTTP service, supply the pinned image change and expected page checksum. The metrics-server shortcut checks its supported image patch and fresh node metrics.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(space) == "" || strings.TrimSpace(kubeContext) == "" {
 				return fmt.Errorf("select a nonempty --space and --kube-context")
 			}
@@ -109,7 +115,10 @@ func newCheckCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			result, _ := checkMetricsInstall(ctx, inst, space, kubeContext, namespace)
+			result, _, err := assessImageRequest(ctx, inst, space, kubeContext, namespace, args[0], images, httpCheck)
+			if err != nil {
+				return err
+			}
 			if asJSON {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
@@ -118,6 +127,8 @@ func newCheckCmd() *cobra.Command {
 			return writeAssessment(cmd.OutOrStdout(), result)
 		},
 	}
+	httpCheck.register(cmd)
+	cmd.Flags().StringArrayVar(&images, "set-image", nil, "one image change, written as repository=repository@sha256:digest")
 	cmd.Flags().StringVar(&space, "space", "", "ConfigHub Space to inspect (required)")
 	cmd.Flags().StringVar(&kubeContext, "kube-context", "", "Kubernetes context to inspect (required)")
 	cmd.Flags().StringVar(&namespace, "namespace", "", "Namespace if the APIService and install record do not identify it (defaults to kube-system)")
@@ -148,13 +159,19 @@ func checkMetricsInstall(ctx context.Context, inst *cliInstaller, space, kubeCon
 	if result.Decision != "preview-candidate" && result.Decision != "verify-running-version" {
 		return result, nil
 	}
+	return decideImagePatch(result, func() (*installer.DeploymentImagePatch, error) {
+		return inst.PlanMetricsServerImagePatch(ctx, space, result.Namespace)
+	}, func() error { return verifyMetricsHealth(ctx, kubeContext, result.Namespace) }, "The v0.8.1 image is running and serving fresh node metrics.")
+}
+
+func decideImagePatch(result installAssessment, getPlan func() (*installer.DeploymentImagePatch, error), verifyHealth func() error, success string) (installAssessment, *installer.DeploymentImagePatch) {
 	if result.origin.UnitID == "" || result.origin.SpaceID == "" || result.origin.RevisionNum < 1 {
 		result.Decision = "inspect"
 		result.Update = "The deployed workload has no verifiable ConfigHub release origin."
 		result.Next = "Identify the source of this Deployment before changing the selected Space."
 		return result, nil
 	}
-	plan, err := inst.PlanMetricsServerImagePatch(ctx, space, result.Namespace)
+	plan, err := getPlan()
 	if err != nil {
 		result.Decision = "inspect"
 		result.Update = "Could not verify the desired Deployment in ConfigHub."
@@ -174,12 +191,12 @@ func checkMetricsInstall(ctx context.Context, inst *cliInstaller, space, kubeCon
 		return result, nil
 	}
 	if result.Decision == "verify-running-version" && !plan.Changed() {
-		if err := verifyMetricsHealth(ctx, kubeContext, result.Namespace); err != nil {
+		if err := verifyHealth(); err != nil {
 			result.Next = "Check rollout health: " + err.Error()
 			return result, nil
 		}
 		result.Decision = "up-to-date"
-		result.Update = "Already up to date. The v0.8.1 image is running and serving fresh node metrics."
+		result.Update = "Already up to date. " + success
 		result.Next = "No action needed."
 		return result, nil
 	}
@@ -235,12 +252,12 @@ func assessMetrics(ctx context.Context, r *installAssessment, rec *installer.Ins
 		r.Next = "Resolve the namespace mismatch with the installer record."
 		return nil
 	}
-	var svc metricService
+	var svc observedService
 	hasService, err := get(ctx, r.Namespace, "service", serviceName, &svc)
 	if err != nil {
 		return err
 	}
-	var dep metricDeployment
+	var dep observedDeployment
 	hasDeploy, err := get(ctx, r.Namespace, "deployment", "metrics-server", &dep)
 	if err != nil {
 		return err
@@ -281,7 +298,29 @@ func assessMetrics(ctx context.Context, r *installAssessment, rec *installer.Ins
 	}
 	// Recognized tracking markers are hints. They alone cannot grant authority
 	// or demonstrate that this workload was delivered from the selected Space.
-	m := dep.Metadata
+	if !inspectDeliveryOrigin(r, dep.Metadata) {
+		return nil
+	}
+	if rec == nil || rec.Version() != "3.13.0" || rec.Record.Selection == nil || rec.Record.Selection.Base != "default" {
+		r.Next = "Identify the installation record, preset and owning source for this workload."
+		return nil
+	}
+	switch image {
+	case metricsPatch:
+		r.Decision = "verify-running-version"
+		r.Update = "The requested digest is already configured."
+		r.Next = "Verify the running image and fresh node metrics before calling it up to date."
+	case metricsImage + ":v0.8.0", metricsImage + "@sha256:89258156d0e9af60403eafd44da9676fd66f600c7934d468ccc17e42b199aee2":
+		r.Decision = "preview-candidate"
+		r.Update = "An image-only update is a candidate for an in-place rollout."
+		r.Next = "Confirm the delivery owner and target prerequisites before previewing the v0.8.1 image update."
+	default:
+		r.Next = "Review the installed image against the supported v0.8.0 baseline."
+	}
+	return nil
+}
+
+func inspectDeliveryOrigin(r *installAssessment, m objectMeta) bool {
 	if raw := m.Annotations["confighub.com/origin"]; raw != "" {
 		var origin releaseOrigin
 		if json.Unmarshal([]byte(raw), &origin) == nil {
@@ -302,23 +341,7 @@ func assessMetrics(ctx context.Context, r *installAssessment, rec *installer.Ins
 		r.Found += " Tracking metadata names " + strings.Join(owners, ", ") + "."
 		r.Decision = "trace-owner"
 		r.Next = "Trace the owning source or release and preview the image change there."
-		return nil
+		return false
 	}
-	if rec == nil || rec.Version() != "3.13.0" || rec.Record.Selection == nil || rec.Record.Selection.Base != "default" {
-		r.Next = "Identify the installation record, preset and owning source for this workload."
-		return nil
-	}
-	switch image {
-	case metricsPatch:
-		r.Decision = "verify-running-version"
-		r.Update = "The requested digest is already configured."
-		r.Next = "Verify the running image and fresh node metrics before calling it up to date."
-	case metricsImage + ":v0.8.0", metricsImage + "@sha256:89258156d0e9af60403eafd44da9676fd66f600c7934d468ccc17e42b199aee2":
-		r.Decision = "preview-candidate"
-		r.Update = "An image-only update is a candidate for an in-place rollout."
-		r.Next = "Confirm the delivery owner and target prerequisites before previewing the v0.8.1 image update."
-	default:
-		r.Next = "Review the installed image against the supported v0.8.0 baseline."
-	}
-	return nil
+	return true
 }

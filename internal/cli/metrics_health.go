@@ -20,13 +20,19 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-type readMetricsResource func(context.Context, string, any) error
+type readHealthResource func(context.Context, string, any) error
 
 func verifyMetricsHealth(ctx context.Context, kubeContext, namespace string) error {
 	if strings.TrimSpace(kubeContext) == "" || strings.TrimSpace(namespace) == "" {
 		return fmt.Errorf("select a nonempty Kubernetes context and namespace")
 	}
-	get := func(ctx context.Context, path string, into any) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return observeMetricsHealth(ctx, namespace, kubectlHealthReader(kubeContext), time.Now)
+}
+
+func kubectlHealthReader(kubeContext string) readHealthResource {
+	return func(ctx context.Context, path string, into any) error {
 		out, err := exec.CommandContext(ctx, "kubectl", "--context="+kubeContext,
 			"--request-timeout=10s", "get", "--raw", path).Output()
 		if err != nil {
@@ -37,35 +43,14 @@ func verifyMetricsHealth(ctx context.Context, kubeContext, namespace string) err
 		}
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	return observeMetricsHealth(ctx, namespace, get, time.Now)
 }
 
-func observeMetricsHealth(ctx context.Context, namespace string, get readMetricsResource, now func() time.Time) error {
-	const workload = "metrics-server"
+func observeMetricsHealth(ctx context.Context, namespace string, get readHealthResource, now func() time.Time) error {
 	const apiName = "v1beta1.metrics.k8s.io"
-	nsPath := "/namespaces/" + url.PathEscape(namespace)
-	appsPath := "/apis/apps/v1" + nsPath
-	corePath := "/api/v1" + nsPath
-
-	var deployment appsv1.Deployment
-	if err := get(ctx, appsPath+"/deployments/"+workload, &deployment); err != nil {
+	workload := healthWorkload{namespace: namespace, deployment: "metrics-server", container: "metrics-server", image: metricsPatch}
+	deploymentUID, err := observeHealthDeployment(ctx, workload, get)
+	if err != nil {
 		return err
-	}
-	if !slices.ContainsFunc(deployment.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
-		return c.Name == workload && c.Image == metricsPatch
-	}) {
-		return fmt.Errorf("Deployment %s/%s does not specify the requested digest", namespace, workload)
-	}
-	status := deployment.Status
-	if deployment.UID == "" || deployment.Generation <= 0 || status.ObservedGeneration != deployment.Generation ||
-		deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 || status.Replicas != 1 ||
-		status.UpdatedReplicas != 1 || status.ReadyReplicas != 1 || status.AvailableReplicas != 1 ||
-		!slices.ContainsFunc(status.Conditions, func(c appsv1.DeploymentCondition) bool {
-			return c.Type == appsv1.DeploymentAvailable && c.Status == corev1.ConditionTrue
-		}) {
-		return fmt.Errorf("Deployment %s/%s does not have a current, available single-replica rollout", namespace, workload)
 	}
 
 	var registration struct {
@@ -91,81 +76,11 @@ func observeMetricsHealth(ctx context.Context, namespace string, get readMetrics
 	if ref.Port != nil {
 		servicePort = *ref.Port
 	}
-	var service corev1.Service
-	if err := get(ctx, corePath+"/services/"+url.PathEscape(ref.Name), &service); err != nil {
-		return err
-	}
-	portIndex := slices.IndexFunc(service.Spec.Ports, func(p corev1.ServicePort) bool {
-		return p.Port == servicePort && p.Protocol == corev1.ProtocolTCP
-	})
-	if service.UID == "" || portIndex < 0 || len(service.Spec.Selector) == 0 ||
-		service.Spec.PublishNotReadyAddresses || service.DeletionTimestamp != nil {
-		return fmt.Errorf("Service %s/%s has no verified APIService backend port and selector", namespace, ref.Name)
-	}
-
-	var endpointSlices discoveryv1.EndpointSliceList
-	query := url.Values{"labelSelector": {discoveryv1.LabelServiceName + "=" + ref.Name}}
-	if err := get(ctx, "/apis/discovery.k8s.io/v1"+nsPath+"/endpointslices?"+query.Encode(), &endpointSlices); err != nil {
-		return err
-	}
-	port := service.Spec.Ports[portIndex]
-	podRef, podAddresses, backendPort, err := metricsServingPod(endpointSlices, &service, port.Name, namespace)
+	backend, err := observeHealthBackend(ctx, workload, deploymentUID, ref.Name, servicePort, get)
 	if err != nil {
 		return err
 	}
-	var pod corev1.Pod
-	if err := get(ctx, corePath+"/pods/"+url.PathEscape(podRef.Name), &pod); err != nil {
-		return err
-	}
-	replicaOwner := metav1.GetControllerOf(&pod)
-	if pod.UID != podRef.UID || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning ||
-		pod.Spec.NodeName == "" || !slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
-		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
-	}) || replicaOwner == nil || replicaOwner.Kind != "ReplicaSet" || replicaOwner.APIVersion != "apps/v1" {
-		return fmt.Errorf("Service backend Pod %s/%s is not a ready ReplicaSet member", namespace, podRef.Name)
-	}
-	for label, value := range service.Spec.Selector {
-		if actual, ok := pod.Labels[label]; !ok || actual != value {
-			return fmt.Errorf("Service backend Pod %s/%s does not match its Service selector", namespace, pod.Name)
-		}
-	}
-	for _, address := range podAddresses {
-		if !slices.ContainsFunc(pod.Status.PodIPs, func(ip corev1.PodIP) bool { return ip.IP == address }) {
-			return fmt.Errorf("Service backend address %s does not belong to Pod %s/%s", address, namespace, pod.Name)
-		}
-	}
-	var replicaSet appsv1.ReplicaSet
-	if err := get(ctx, appsPath+"/replicasets/"+url.PathEscape(replicaOwner.Name), &replicaSet); err != nil {
-		return err
-	}
-	if replicaOwner.UID == "" || replicaSet.UID != replicaOwner.UID || replicaSet.DeletionTimestamp != nil ||
-		!hasMetricsController(&replicaSet, "apps/v1", "Deployment", deployment.UID) {
-		return fmt.Errorf("Service backend Pod %s/%s is not controlled by the verified Deployment", namespace, pod.Name)
-	}
-	specIndex := slices.IndexFunc(pod.Spec.Containers, func(c corev1.Container) bool {
-		return c.Name == workload && c.Image == metricsPatch
-	})
-	if specIndex < 0 {
-		return fmt.Errorf("Service backend Pod %s/%s does not specify the requested digest", namespace, pod.Name)
-	}
-	if !slices.ContainsFunc(pod.Spec.Containers[specIndex].Ports, func(p corev1.ContainerPort) bool {
-		if p.Protocol != corev1.ProtocolTCP || p.ContainerPort != backendPort {
-			return false
-		}
-		if port.TargetPort.StrVal != "" {
-			return p.Name == port.TargetPort.StrVal
-		}
-		return p.ContainerPort == port.TargetPort.IntVal
-	}) {
-		return fmt.Errorf("Service backend port does not match the Metrics Server container in Pod %s/%s", namespace, pod.Name)
-	}
-	containerIndex := slices.IndexFunc(pod.Status.ContainerStatuses, func(c corev1.ContainerStatus) bool {
-		return c.Name == workload && c.Ready && c.State.Running != nil && !c.State.Running.StartedAt.IsZero()
-	})
-	if containerIndex < 0 {
-		return fmt.Errorf("Pod %s/%s does not have a ready Metrics Server container with a known start time", namespace, pod.Name)
-	}
-	container := pod.Status.ContainerStatuses[containerIndex]
+	pod, container := backend.pod, backend.container
 	var node corev1.Node
 	if err := get(ctx, "/api/v1/nodes/"+url.PathEscape(pod.Spec.NodeName), &node); err != nil {
 		return err
@@ -193,12 +108,137 @@ func observeMetricsHealth(ctx context.Context, namespace string, get readMetrics
 	return nil
 }
 
-func hasMetricsController(obj metav1.Object, apiVersion, kind string, uid types.UID) bool {
+type healthWorkload struct {
+	namespace, deployment, container, image string
+}
+
+type healthBackend struct {
+	pod         corev1.Pod
+	container   corev1.ContainerStatus
+	servicePort corev1.ServicePort
+	podPort     int32
+}
+
+func observeHealthDeployment(ctx context.Context, workload healthWorkload, get readHealthResource) (types.UID, error) {
+	nsPath := "/namespaces/" + url.PathEscape(workload.namespace)
+	appsPath := "/apis/apps/v1" + nsPath
+
+	var deployment appsv1.Deployment
+	if err := get(ctx, appsPath+"/deployments/"+url.PathEscape(workload.deployment), &deployment); err != nil {
+		return "", err
+	}
+	if !slices.ContainsFunc(deployment.Spec.Template.Spec.Containers, func(c corev1.Container) bool {
+		return c.Name == workload.container && samePinnedImage(c.Image, workload.image)
+	}) {
+		return "", fmt.Errorf("Deployment %s/%s does not specify the requested digest", workload.namespace, workload.deployment)
+	}
+	status := deployment.Status
+	if deployment.UID == "" || deployment.DeletionTimestamp != nil || deployment.Generation <= 0 || status.ObservedGeneration != deployment.Generation ||
+		deployment.Spec.Replicas == nil || *deployment.Spec.Replicas != 1 || status.Replicas != 1 ||
+		status.UpdatedReplicas != 1 || status.ReadyReplicas != 1 || status.AvailableReplicas != 1 ||
+		!slices.ContainsFunc(status.Conditions, func(c appsv1.DeploymentCondition) bool {
+			return c.Type == appsv1.DeploymentAvailable && c.Status == corev1.ConditionTrue
+		}) {
+		return "", fmt.Errorf("Deployment %s/%s does not have a current, available single-replica rollout", workload.namespace, workload.deployment)
+	}
+
+	return deployment.UID, nil
+}
+
+func observeHealthBackend(ctx context.Context, workload healthWorkload, deploymentUID types.UID, serviceName string, servicePort int32, get readHealthResource) (healthBackend, error) {
+	namespace := workload.namespace
+	nsPath := "/namespaces/" + url.PathEscape(namespace)
+	appsPath := "/apis/apps/v1" + nsPath
+	corePath := "/api/v1" + nsPath
+
+	var service corev1.Service
+	if err := get(ctx, corePath+"/services/"+url.PathEscape(serviceName), &service); err != nil {
+		return healthBackend{}, err
+	}
+	portIndex := slices.IndexFunc(service.Spec.Ports, func(p corev1.ServicePort) bool {
+		return p.Port == servicePort && p.Protocol == corev1.ProtocolTCP
+	})
+	if service.UID == "" || portIndex < 0 || len(service.Spec.Selector) == 0 ||
+		service.Spec.PublishNotReadyAddresses || service.DeletionTimestamp != nil {
+		return healthBackend{}, fmt.Errorf("Service %s/%s has no verified TCP backend port and selector", namespace, serviceName)
+	}
+
+	var endpointSlices discoveryv1.EndpointSliceList
+	query := url.Values{"labelSelector": {discoveryv1.LabelServiceName + "=" + serviceName}}
+	if err := get(ctx, "/apis/discovery.k8s.io/v1"+nsPath+"/endpointslices?"+query.Encode(), &endpointSlices); err != nil {
+		return healthBackend{}, err
+	}
+	port := service.Spec.Ports[portIndex]
+	podRef, podAddresses, backendPort, err := healthServingPod(endpointSlices, &service, port.Name, namespace)
+	if err != nil {
+		return healthBackend{}, err
+	}
+	var pod corev1.Pod
+	if err := get(ctx, corePath+"/pods/"+url.PathEscape(podRef.Name), &pod); err != nil {
+		return healthBackend{}, err
+	}
+	replicaOwner := metav1.GetControllerOf(&pod)
+	if pod.UID != podRef.UID || pod.DeletionTimestamp != nil || pod.Status.Phase != corev1.PodRunning ||
+		pod.Spec.NodeName == "" || !slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+	}) || replicaOwner == nil || replicaOwner.Kind != "ReplicaSet" || replicaOwner.APIVersion != "apps/v1" {
+		return healthBackend{}, fmt.Errorf("Service backend Pod %s/%s is not a ready ReplicaSet member", namespace, podRef.Name)
+	}
+	for label, value := range service.Spec.Selector {
+		if actual, ok := pod.Labels[label]; !ok || actual != value {
+			return healthBackend{}, fmt.Errorf("Service backend Pod %s/%s does not match its Service selector", namespace, pod.Name)
+		}
+	}
+	for _, address := range podAddresses {
+		if !slices.ContainsFunc(pod.Status.PodIPs, func(ip corev1.PodIP) bool { return ip.IP == address }) {
+			return healthBackend{}, fmt.Errorf("Service backend address %s does not belong to Pod %s/%s", address, namespace, pod.Name)
+		}
+	}
+	var replicaSet appsv1.ReplicaSet
+	if err := get(ctx, appsPath+"/replicasets/"+url.PathEscape(replicaOwner.Name), &replicaSet); err != nil {
+		return healthBackend{}, err
+	}
+	if replicaOwner.UID == "" || replicaSet.UID != replicaOwner.UID || replicaSet.DeletionTimestamp != nil ||
+		!hasHealthController(&replicaSet, "apps/v1", "Deployment", deploymentUID) {
+		return healthBackend{}, fmt.Errorf("Service backend Pod %s/%s is not controlled by the verified Deployment", namespace, pod.Name)
+	}
+	specIndex := slices.IndexFunc(pod.Spec.Containers, func(c corev1.Container) bool {
+		return c.Name == workload.container && samePinnedImage(c.Image, workload.image)
+	})
+	if specIndex < 0 {
+		return healthBackend{}, fmt.Errorf("Service backend Pod %s/%s does not specify the requested digest", namespace, pod.Name)
+	}
+	if !slices.ContainsFunc(pod.Spec.Containers[specIndex].Ports, func(p corev1.ContainerPort) bool {
+		if p.Protocol != corev1.ProtocolTCP || p.ContainerPort != backendPort {
+			return false
+		}
+		if port.TargetPort.StrVal != "" {
+			return p.Name == port.TargetPort.StrVal
+		}
+		targetPort := port.TargetPort.IntVal
+		if targetPort == 0 {
+			targetPort = port.Port
+		}
+		return p.ContainerPort == targetPort
+	}) {
+		return healthBackend{}, fmt.Errorf("Service backend port does not match container %s in Pod %s/%s", workload.container, namespace, pod.Name)
+	}
+	containerIndex := slices.IndexFunc(pod.Status.ContainerStatuses, func(c corev1.ContainerStatus) bool {
+		return c.Name == workload.container && c.Ready && c.State.Running != nil && !c.State.Running.StartedAt.IsZero()
+	})
+	if containerIndex < 0 {
+		return healthBackend{}, fmt.Errorf("Pod %s/%s does not have a ready container %s with a known start time", namespace, pod.Name, workload.container)
+	}
+	container := pod.Status.ContainerStatuses[containerIndex]
+	return healthBackend{pod: pod, container: container, servicePort: port, podPort: backendPort}, nil
+}
+
+func hasHealthController(obj metav1.Object, apiVersion, kind string, uid types.UID) bool {
 	ref := metav1.GetControllerOf(obj)
 	return ref != nil && ref.APIVersion == apiVersion && ref.Kind == kind && ref.UID == uid
 }
 
-func metricsServingPod(list discoveryv1.EndpointSliceList, service *corev1.Service, portName, namespace string) (corev1.ObjectReference, []string, int32, error) {
+func healthServingPod(list discoveryv1.EndpointSliceList, service *corev1.Service, portName, namespace string) (corev1.ObjectReference, []string, int32, error) {
 	var podRef corev1.ObjectReference
 	var addresses []string
 	var backendPort int32
@@ -220,7 +260,7 @@ func metricsServingPod(list discoveryv1.EndpointSliceList, service *corev1.Servi
 				continue
 			}
 			if slice.Labels[discoveryv1.LabelServiceName] != service.Name ||
-				!hasMetricsController(&slice, "v1", "Service", service.UID) ||
+				!hasHealthController(&slice, "v1", "Service", service.UID) ||
 				endpoint.Conditions.Ready == nil ||
 				(endpoint.Conditions.Serving != nil && !*endpoint.Conditions.Serving) ||
 				(endpoint.Conditions.Terminating != nil && *endpoint.Conditions.Terminating) {
@@ -246,12 +286,7 @@ func metricsServingPod(list discoveryv1.EndpointSliceList, service *corev1.Servi
 func metricsRuntimeImageMatches(imageID, os, arch string) bool {
 	// A CRI may report a bare digest or a repository-qualified pullable image ID.
 	// Accept only an exact digest from the pinned index or its verified platform manifest.
-	for _, prefix := range []string{"docker-pullable://", "docker://", "containerd://", "cri-o://"} {
-		if strings.HasPrefix(imageID, prefix) {
-			imageID = strings.TrimPrefix(imageID, prefix)
-			break
-		}
-	}
+	imageID = healthRuntimeImageID(imageID)
 	indexDigest := strings.TrimPrefix(metricsPatch, metricsImage+"@")
 	digest := strings.TrimPrefix(imageID, metricsImage+"@")
 	if digest == indexDigest {
@@ -268,4 +303,13 @@ func metricsRuntimeImageMatches(imageID, os, arch string) bool {
 	default:
 		return false
 	}
+}
+
+func healthRuntimeImageID(imageID string) string {
+	for _, prefix := range []string{"docker-pullable://", "docker://", "containerd://", "cri-o://"} {
+		if strings.HasPrefix(imageID, prefix) {
+			return strings.TrimPrefix(imageID, prefix)
+		}
+	}
+	return imageID
 }
