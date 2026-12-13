@@ -8,12 +8,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-
-	"k8s.io/apimachinery/pkg/labels"
 	"strings"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/spf13/cobra"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/confighub/installer/pkg/api"
@@ -101,7 +100,15 @@ func assessImageRequest(ctx context.Context, inst *cliInstaller, space, kubeCont
 		return r, nil, nil
 	}
 	r.Found = fmt.Sprintf("Deployment %s/%s configures %s for container %s.", recorded, dep.Metadata.Name, baseline, container)
-	if !inspectDeliveryOrigin(&r, dep.Metadata) {
+	direct := inspectDeliveryOrigin(&r, dep.Metadata)
+	if direct {
+		// A managed Service also rules out the direct update path.
+		ownerAssessment := r
+		if !inspectDeliveryOrigin(&ownerAssessment, svc.Metadata) {
+			ownerAssessment.origin = r.origin
+			return ownerAssessment, nil, nil
+		}
+	} else if baseline != desired || !sameHTTPDeliveryOwner(dep.Metadata, svc.Metadata, recorded) {
 		return r, nil, nil
 	}
 	var serviceOrigin releaseOrigin
@@ -115,6 +122,15 @@ func assessImageRequest(ctx context.Context, inst *cliInstaller, space, kubeCont
 		return r, nil, nil
 	}
 	probe := httpWorkloadHealth{Namespace: recorded, Deployment: dep.Metadata.Name, Container: container, Image: baseline, Service: httpCheck.service, Path: httpCheck.path, Port: httpCheck.port, BodySHA256: httpCheck.body}
+	if !direct {
+		if serviceOrigin.UnitID == "" || serviceOrigin.RevisionNum < 1 ||
+			dep.Metadata.ResourceVersion == "" || svc.Metadata.ResourceVersion == "" {
+			r.Next = "Verify the Service release origin and current workload metadata."
+			return r, nil, nil
+		}
+		probe.deploymentVersion = dep.Metadata.ResourceVersion
+		probe.serviceVersion = svc.Metadata.ResourceVersion
+	}
 	health := func() error { return verifyHTTPWorkloadHealth(ctx, kubeContext, probe) }
 	if baseline == desired {
 		r.Decision = "verify-running-version"
@@ -124,8 +140,15 @@ func assessImageRequest(ctx context.Context, inst *cliInstaller, space, kubeCont
 		r.Update = "An image-only update is a candidate for an in-place rollout."
 	}
 	r, plan := decideImagePatch(r, func() (*installer.DeploymentImagePatch, error) {
+		if !direct {
+			return inst.VerifyDeploymentImage(ctx, space, recorded, pkg, dep.Metadata.Name, container, desired)
+		}
 		return inst.PlanDeploymentImagePatch(ctx, space, recorded, pkg, dep.Metadata.Name, container, baseline, desired)
 	}, health, "The requested image is serving the expected HTTP page.")
+	if !direct {
+		// Managed delivery can only report an already verified result.
+		return r, nil, nil
+	}
 	if plan != nil {
 		if err := health(); err != nil {
 			r.Decision = "inspect"
@@ -135,6 +158,43 @@ func assessImageRequest(ctx context.Context, inst *cliInstaller, space, kubeCont
 		}
 	}
 	return r, plan, nil
+}
+
+// The two objects must point to the same controller source. An Argo
+// annotation copied from another resource does not establish ownership.
+func sameHTTPDeliveryOwner(deployment, service objectMeta, namespace string) bool {
+	owner := httpDeliveryOwner(deployment, namespace, "apps/Deployment")
+	return owner != "" && owner == httpDeliveryOwner(service, namespace, "/Service")
+}
+
+func httpDeliveryOwner(m objectMeta, namespace, groupKind string) string {
+	if m.Name == "" || m.Namespace != namespace || m.Annotations["meta.helm.sh/release-name"] != "" {
+		return ""
+	}
+	var owners []string
+	for _, prefix := range []string{"kustomize.toolkit.fluxcd.io/", "helm.toolkit.fluxcd.io/"} {
+		name, ns := m.Labels[prefix+"name"], m.Labels[prefix+"namespace"]
+		if name == "" && ns == "" {
+			continue
+		}
+		if len(validation.IsDNS1123Subdomain(name)) != 0 || len(validation.IsDNS1123Label(ns)) != 0 {
+			return ""
+		}
+		owners = append(owners, prefix+ns+"/"+name)
+	}
+	if tracking := m.Annotations["argocd.argoproj.io/tracking-id"]; tracking != "" || m.Labels["argocd.argoproj.io/instance"] != "" {
+		app, resource, ok := strings.Cut(tracking, ":")
+		instance := m.Labels["argocd.argoproj.io/instance"]
+		if !ok || len(validation.IsDNS1123Subdomain(app)) != 0 || resource != groupKind+":"+namespace+"/"+m.Name ||
+			instance != "" && instance != app {
+			return ""
+		}
+		owners = append(owners, "argocd/"+m.Annotations["argocd.argoproj.io/installation-id"]+"/"+app)
+	}
+	if len(owners) == 1 {
+		return owners[0]
+	}
+	return ""
 }
 
 func simpleImagePreset(rec *api.Record) bool {

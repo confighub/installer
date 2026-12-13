@@ -45,3 +45,57 @@ func TestSimpleImagePresetHonorsPrerequisites(t *testing.T) {
 		t.Fatal("accepted an unchecked prerequisite")
 	}
 }
+
+func TestSameHTTPDeliveryOwner(t *testing.T) {
+	const namespace = "web"
+	for _, tc := range []struct {
+		name   string
+		mutate func(deploy, service *objectMeta)
+		want   bool
+	}{
+		{"same Flux source", func(_, _ *objectMeta) {}, true},
+		{"different Flux sources", func(_, svc *objectMeta) {
+			svc.Labels["kustomize.toolkit.fluxcd.io/name"] = "other"
+		}, false},
+		{"incomplete Flux identity", func(dep, _ *objectMeta) {
+			delete(dep.Labels, "kustomize.toolkit.fluxcd.io/namespace")
+		}, false},
+		{"two Flux sources", func(dep, _ *objectMeta) {
+			dep.Labels["helm.toolkit.fluxcd.io/name"] = "release"
+			dep.Labels["helm.toolkit.fluxcd.io/namespace"] = namespace
+		}, false},
+		{"Flux and Helm", func(dep, _ *objectMeta) {
+			dep.Annotations["meta.helm.sh/release-name"] = "release"
+		}, false},
+		{"Flux and Argo", func(dep, _ *objectMeta) {
+			dep.Annotations["argocd.argoproj.io/tracking-id"] = "app:apps/Deployment:web/frontend"
+		}, false},
+		{"same Argo Application", func(dep, svc *objectMeta) {
+			dep.Labels, svc.Labels = nil, nil
+			dep.Annotations["argocd.argoproj.io/tracking-id"] = "app:apps/Deployment:web/frontend"
+			svc.Annotations["argocd.argoproj.io/tracking-id"] = "app:/Service:web/frontend"
+		}, true},
+		{"copied Argo tracking", func(dep, svc *objectMeta) {
+			dep.Labels, svc.Labels = nil, nil
+			dep.Annotations["argocd.argoproj.io/tracking-id"] = "app:apps/Deployment:web/frontend"
+			svc.Annotations["argocd.argoproj.io/tracking-id"] = "app:apps/Deployment:web/frontend"
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := func() objectMeta {
+				return objectMeta{
+					Name: "frontend", Namespace: namespace, Annotations: map[string]string{},
+					Labels: map[string]string{
+						"kustomize.toolkit.fluxcd.io/name":      "source",
+						"kustomize.toolkit.fluxcd.io/namespace": "flux-system",
+					},
+				}
+			}
+			deploy, service := meta(), meta()
+			tc.mutate(&deploy, &service)
+			if got := sameHTTPDeliveryOwner(deploy, service, namespace); got != tc.want {
+				t.Fatalf("same owner = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}

@@ -51,6 +51,13 @@ func (i *Installer) PlanDeploymentImagePatch(ctx context.Context, space, namespa
 	return i.planDeploymentImagePatch(ctx, space, namespace, packageName, workload, container, desired, baseline)
 }
 
+// VerifyDeploymentImage reads the current package-owned Deployment Unit and
+// requires its image to already match the requested digest. It cannot preview
+// or apply an update.
+func (i *Installer) VerifyDeploymentImage(ctx context.Context, space, namespace, packageName, workload, container, desired string) (*DeploymentImagePatch, error) {
+	return i.planDeploymentImagePatch(ctx, space, namespace, packageName, workload, container, desired)
+}
+
 func (i *Installer) planDeploymentImagePatch(ctx context.Context, space, namespace, packageName, workload, container, desired string, baselines ...string) (*DeploymentImagePatch, error) {
 	if strings.TrimSpace(space) == "" || strings.TrimSpace(packageName) == "" {
 		return nil, errors.New("the Deployment image patch requires a Space and package name")
@@ -112,10 +119,10 @@ func (i *Installer) planDeploymentImagePatch(ctx context.Context, space, namespa
 		client: c, unit: *unit, updated: updated, namespace: namespace, packageName: packageName, workload: workload,
 	}
 	wantETag := fmt.Sprintf("%x", sha256.Sum256(res.Body))
-	if unit.DataHash != "" && unit.DataHash != wantETag {
+	if (len(baselines) == 0 || unit.DataHash != "") && unit.DataHash != wantETag {
 		return nil, fmt.Errorf("Unit %s/%s changed during inspection; plan again", space, unit.Slug)
 	}
-	if !plan.Changed() {
+	if len(baselines) == 0 || !plan.Changed() {
 		return plan, nil
 	}
 	etag := res.HTTPResponse.Header.Get("ETag")

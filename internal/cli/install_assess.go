@@ -41,10 +41,11 @@ type installAssessment struct {
 }
 
 type objectMeta struct {
-	Name        string
-	Namespace   string
-	Labels      map[string]string
-	Annotations map[string]string
+	Name            string
+	Namespace       string
+	ResourceVersion string
+	Labels          map[string]string
+	Annotations     map[string]string
 }
 
 type observedService struct {
@@ -328,7 +329,8 @@ func inspectDeliveryOrigin(r *installAssessment, m objectMeta) bool {
 		}
 	}
 	var owners []string
-	if m.Labels["kustomize.toolkit.fluxcd.io/name"] != "" || m.Labels["helm.toolkit.fluxcd.io/name"] != "" {
+	if m.Labels["kustomize.toolkit.fluxcd.io/name"] != "" || m.Labels["helm.toolkit.fluxcd.io/name"] != "" ||
+		m.Labels["kustomize.toolkit.fluxcd.io/namespace"] != "" || m.Labels["helm.toolkit.fluxcd.io/namespace"] != "" {
 		owners = append(owners, "Flux")
 	}
 	if m.Annotations["argocd.argoproj.io/tracking-id"] != "" || m.Labels["argocd.argoproj.io/instance"] != "" {
