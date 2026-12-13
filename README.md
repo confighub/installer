@@ -158,6 +158,56 @@ bin/installer install ./examples/hello-app --space my-greeter \
   --non-interactive --select monitoring --namespace demo
 ```
 
+To assess the Metrics Server v0.8.0 to v0.8.1 image patch before changing an
+installation, select the ConfigHub Space and Kubernetes context explicitly:
+
+```sh
+cub installer check metrics-server --space my-metrics --kube-context my-cluster
+```
+
+For an existing installation, install runs this check automatically when you
+request the supported image patch. The package stays at 3.13.0. The following
+command updates its Deployment Unit to the pinned v0.8.1 digest:
+
+```sh
+image=registry.k8s.io/metrics-server/metrics-server
+cub installer install metrics-server-metrics-server:3.13.0 \
+  --space my-metrics --kube-context my-cluster --set-image "$image=$image:v0.8.1"
+```
+
+Publish and deliver the resulting ConfigHub release through your normal path.
+Repeat the same install command after delivery. It reports **Already up to
+date** when the selected Unit revision is deployed, its ready single-replica
+backend runs the requested image and returns fresh node metrics.
+
+This path supports the default preset and checks the release origin against the
+Unit in the named Space. An uncertain origin or controller handoff prompts
+inspection. A pending release prompts a delivery check. The explicit check
+also supports `--json`. Exit zero for that command means it produced a report.
+An install that cannot verify its next step returns an error before setup.
+
+For an HTTP application on a single-replica Deployment, either verb accepts
+the same pinned image request and expected page checksum:
+
+```sh
+args=("$package" --space "$space" --kube-context "$cluster"
+      --set-image "$repository=$pinned_image" --http-service "$service"
+      --expect-body-sha256 "$expected_sha256")
+cub installer check "${args[@]}"
+cub installer install "${args[@]}"
+```
+
+Supply the checksum from a known-good page. The default is `GET /` on port
+80. Use `--http-path` and `--http-port` for another endpoint. The check follows
+the Service to the serving Deployment and tests the page before the Unit
+update. After release delivery it checks the runtime digest and page again.
+This path handles an installed default preset with no extra components or
+setup prerequisites and one unambiguous container in the selected repository.
+
+If you have the current and proposed manifests, the Workshop plugin also offers
+`cub config diff before.yaml after.yaml` to show the edits and
+`cub config check after.yaml` to check the candidate file.
+
 A package ConfigHub publishes is named by itself, its newest release
 unless a version is given: `installer install k8sbot --space k8sbot`, or
 `k8sbot:v0.2.13`. A package on this machine is always written as a path, as
