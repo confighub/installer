@@ -186,6 +186,20 @@ inspection. A pending release prompts a delivery check. The explicit check
 also supports `--json`. Exit zero for that command means it produced a report.
 An install that cannot verify its next step returns an error before setup.
 
+For an installed Metrics Server 3.13.0 `external-tls-ca` preset, the same
+check reports whether the serving Secret is missing, target inspection failed,
+or the live APIService CA bundle and Service DNS name verify the certificate
+on a fresh TLS connection. It reads the serving Secret to check that both TLS
+keys are present and opens a temporary loopback port-forward to one backing
+Pod. The output contains no Secret values. The probe needs permission to use
+`pods/portforward` and does not verify the aggregator's network path or metrics
+freshness. The image update command runs this diagnostic before stopping for
+review of the external TLS preset.
+
+If the owning source confirms an intended CA rotation, set `apiServiceCaBundle`
+to the base64-encoded PEM bundle that trusts the serving certificate, deliver
+the resulting change to `APIService.spec.caBundle`, and run the check again.
+
 For an HTTP application on a single-replica Deployment, either verb accepts
 the same pinned image request and expected page checksum:
 
@@ -203,6 +217,10 @@ the Service to the serving Deployment and tests the page before the Unit
 update. After release delivery it checks the runtime digest and page again.
 This path handles an installed default preset with no extra components or
 setup prerequisites and one unambiguous container in the selected repository.
+
+With installer v0.7.1, a pending image change for a Flux- or Argo CD-managed
+workload points you to the owning source. After delivery, repeating the same
+command verifies the running digest and page checksum without writing changes.
 
 If you have the current and proposed manifests, the Workshop plugin also offers
 `cub config diff before.yaml after.yaml` to show the edits and

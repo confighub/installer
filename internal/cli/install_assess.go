@@ -68,7 +68,12 @@ type observedDeployment struct {
 type apiRegistration struct {
 	Metadata objectMeta
 	Spec     struct {
-		Service *struct{ Name, Namespace string }
+		Service *struct {
+			Name, Namespace string
+			Port            *int32
+		}
+		CABundle              []byte
+		InsecureSkipTLSVerify bool
 	}
 }
 
@@ -104,8 +109,8 @@ func newCheckCmd() *cobra.Command {
 	var images []string
 	var httpCheck httpCheckOptions
 	cmd := &cobra.Command{
-		Use: "check <package>", Short: "Check an image change against the installed package and its serving workload",
-		Long: "Inspect the installed Unit and the selected Kubernetes target. For an HTTP service, supply the pinned image change and expected page checksum. The metrics-server shortcut checks its supported image patch and fresh node metrics.",
+		Use: "check <package>", Short: "Check the installed package and its serving workload",
+		Long: "Inspect the installed Unit and the selected Kubernetes target. For an HTTP service, supply the pinned image change and expected page checksum. The metrics-server shortcut checks external serving TLS or assesses the supported default-preset image patch.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if strings.TrimSpace(space) == "" || strings.TrimSpace(kubeContext) == "" {
@@ -153,6 +158,9 @@ func checkMetricsInstall(ctx context.Context, inst *cliInstaller, space, kubeCon
 		result.Record = "Could not verify the installer record."
 	}
 	if err := assessMetrics(ctx, &result, rec, targetReader(kubeContext)); err != nil {
+		if usesExternalMetricsTLS(rec) {
+			result.Decision = "target-unavailable"
+		}
 		result.Update = "Unknown. Target inspection was incomplete."
 		result.Next = fmt.Sprintf("Check read access and connectivity to %s (%s).", kubeContext, err)
 	}
@@ -251,6 +259,10 @@ func assessMetrics(ctx context.Context, r *installAssessment, rec *installer.Ins
 	}
 	if recordNS != "" && r.Namespace != recordNS {
 		r.Next = "Resolve the namespace mismatch with the installer record."
+		return nil
+	}
+	if usesExternalMetricsTLS(rec) {
+		assessMetricsTrust(ctx, r, api)
 		return nil
 	}
 	var svc observedService
