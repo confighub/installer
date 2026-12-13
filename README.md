@@ -186,6 +186,16 @@ inspection. A pending release prompts a delivery check. The explicit check
 also supports `--json`. Exit zero for that command means it produced a report.
 An install that cannot verify its next step returns an error before setup.
 
+For an installed Metrics Server 3.13.0 `external-tls-ca` preset, the same
+check reports whether the serving Secret is missing, target inspection failed,
+or the live APIService CA bundle and Service DNS name verify the certificate
+on a fresh TLS connection. It reads the serving Secret to check that both TLS
+keys are present and opens a temporary loopback port-forward to one backing
+Pod. The output contains no Secret values. The probe needs permission to use
+`pods/portforward` and does not verify the aggregator's network path or metrics
+freshness. The image update command runs this diagnostic before stopping for
+review of the external TLS preset.
+
 For an HTTP application on a single-replica Deployment, either verb accepts
 the same pinned image request and expected page checksum:
 
